@@ -848,17 +848,17 @@ class App(ctk.CTk):
         log(f"  Folder: {base_dir}")
         log(f"{'─'*50}")
 
-        # Pass 0: PII stripping (only when project has PII config)
-        pii_classes  = project.get("pii_remove_css_classes", [])
-        pii_strings  = project.get("pii_replace_strings", {})
-        if pii_classes or pii_strings:
-            log("Pass 0: stripping PII…")
-            from pathlib import Path
-            cleaned, skipped = sp.strip_scrape(
-                Path(base_dir), pii_classes, pii_strings,
-                dry_run=False, log_fn=log,
-            )
-            log(f"  {cleaned} page(s) cleaned, {skipped} unchanged.")
+        # Pass 0: PII stripping — always runs with the built-in default patterns;
+        # project config can add extra classes/strings on top.
+        from pathlib import Path
+        pii_classes = list(sp._REMOVE_CLASS_PATTERNS) + project.get("pii_remove_css_classes", [])
+        pii_strings = project.get("pii_replace_strings", {})
+        log("Pass 0: stripping PII…")
+        cleaned, skipped = sp.strip_scrape(
+            Path(base_dir), pii_classes, pii_strings,
+            dry_run=False, log_fn=log,
+        )
+        log(f"  {cleaned} page(s) cleaned, {skipped} unchanged.")
 
         # Pass 1: rewrite internal links
         log("Pass 1: rewriting internal links…")
