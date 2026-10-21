@@ -133,6 +133,24 @@ def _base_domain(netloc: str) -> str:
     return netloc.replace("www.", "")
 
 
+def _strip_pii(soup, cfg: dict) -> int:
+    """Remove PII elements from soup in-place. Returns number of elements removed."""
+    patterns = cfg.get("pii_remove_css_classes", [])
+    if not patterns:
+        return 0
+    to_remove = []
+    for tag in soup.find_all(True):
+        cls = tag.get("class")
+        if not cls:
+            continue
+        joined = " ".join(cls) if isinstance(cls, list) else str(cls)
+        if any(p in joined for p in patterns):
+            to_remove.append(tag)
+    for tag in to_remove:
+        tag.decompose()
+    return len(to_remove)
+
+
 def _rewrite_html(html_bytes: bytes, page_url: str, out: str, cfg: dict) -> bytes:
     """Rewrite absolute asset URLs in HTML to relative local paths for offline viewing."""
     if not BS4_OK:
@@ -206,7 +224,20 @@ def _rewrite_html(html_bytes: bytes, page_url: str, out: str, cfg: dict) -> byte
                 if r:
                     tag["href"] = r
 
-        return soup.encode("utf-8")
+        # ── PII element removal ──
+        _strip_pii(soup, cfg)
+
+        result = soup.encode("utf-8")
+
+        # ── PII string replacement (runs on final HTML text) ──
+        pii_strings = cfg.get("pii_replace_strings", {})
+        if pii_strings:
+            text = result.decode("utf-8", errors="replace")
+            for src, dst in pii_strings.items():
+                text = text.replace(src, dst)
+            result = text.encode("utf-8")
+
+        return result
     except Exception:
         return html_bytes
 

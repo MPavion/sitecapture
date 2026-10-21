@@ -7,16 +7,19 @@ Usage:
 Example:
     python fix_links.py "X:/Educational/Video Production Skills/HookPoint Website Rip"
 
-Runs two passes:
+Runs four passes:
   1. Rewrite all same-domain hrefs (anchors, images, CSS, JS) to relative local paths.
-  2. Replace external video iframes with <video> tags pointing to locally downloaded files
+  2. Inject offline accordion toggle script into pages that need it.
+  3. Replace external video iframes with <video> tags pointing to locally downloaded files
      (requires media_map.json — generated automatically by the scraper on each run).
+  4. Fetch any missing CDN images that the scraper couldn't download due to stay_on_domain.
 """
 
 import os
 import re
 import sys
 import json
+import time
 from urllib.parse import urljoin, urlparse
 
 try:
@@ -148,8 +151,11 @@ def rewrite_file(local_path: str, base_dir: str) -> bool:
             if r:
                 tag["src"] = r
 
-        # Images
+        # Images (skip <source> inside <video> — those were placed by fix_video_embeds
+        # and reference files outside the page's domain, so urljoin would corrupt them)
         for tag in soup.find_all(["img", "source"]):
+            if tag.name == "source" and tag.parent and tag.parent.name == "video":
+                continue
             for attr in ("src", "data-src", "data-lazy-src"):
                 val = tag.get(attr, "")
                 if val:
@@ -384,6 +390,121 @@ def fix_video_embeds(base_dir: str) -> tuple[int, int]:
     return files_changed, total
 
 
+# ── pass 4: fetch missing CDN images ─────────────────────────────────────────
+
+def _collect_missing_images(base_dir: str) -> dict:
+    """
+    Walk every HTML file. For each <img>/<source> whose src/srcset resolves to a
+    missing local file, reconstruct the CDN https:// URL.
+    Returns  {local_disk_path: cdn_url}.
+    """
+    missing: dict = {}
+
+    for root, _dirs, files in os.walk(base_dir):
+        for fname in files:
+            if not fname.lower().endswith((".html", ".htm")):
+                continue
+            path = os.path.join(root, fname)
+            page_dir = os.path.dirname(path)
+            try:
+                with open(path, "rb") as fh:
+                    soup = BeautifulSoup(fh.read(), "lxml")
+            except Exception:
+                continue
+
+            for tag in soup.find_all(["img", "source"]):
+                if "video" in (tag.get("type") or "") or "audio" in (tag.get("type") or ""):
+                    continue
+
+                srcs = []
+                for attr in ("src", "data-src", "data-lazy-src"):
+                    val = tag.get(attr, "")
+                    if val and not val.startswith("data:"):
+                        srcs.append(val)
+                for entry in (tag.get("srcset") or "").split(","):
+                    parts = entry.strip().split()
+                    if parts and not parts[0].startswith("data:"):
+                        srcs.append(parts[0])
+
+                for rel_src in srcs:
+                    full = os.path.normpath(os.path.join(page_dir, rel_src))
+                    if os.path.exists(full) or full in missing:
+                        continue
+
+                    try:
+                        rel_from_base = os.path.relpath(full, base_dir).replace(os.sep, "/")
+                    except ValueError:
+                        continue
+
+                    # Reconstruct the CDN URL from the original src attribute.
+                    # If src looks like a bare domain URL ("cdn.foo.com/path/img.svg",
+                    # no leading / . or http), just prepend https://.
+                    # Otherwise fall back to finding the CDN domain in the local path,
+                    # skipping segment 0 which is always the site's own domain.
+                    first_seg = rel_src.lstrip("./").split("/")[0]
+                    if (not rel_src.startswith(("/", ".", "http"))
+                            and "." in first_seg
+                            and not first_seg.startswith("_")):
+                        cdn_url = "https://" + rel_src.lstrip("./")
+                    else:
+                        segments = rel_from_base.split("/")
+                        cdn_start = None
+                        for i, seg in enumerate(segments):
+                            if i == 0:
+                                continue  # skip the site domain
+                            if "." in seg and not seg.startswith("_"):
+                                cdn_start = i
+                                break
+                        if cdn_start is None:
+                            continue
+                        cdn_domain = segments[cdn_start]
+                        cdn_path   = "/".join(segments[cdn_start + 1:])
+                        cdn_url    = f"https://{cdn_domain}/{cdn_path}"
+                    missing[full] = cdn_url
+
+    return missing
+
+
+def fetch_missing_images(base_dir: str) -> tuple:
+    """Download CDN images referenced in HTML but missing on disk. Returns (downloaded, failed)."""
+    try:
+        import requests
+    except ImportError:
+        print("  ⚠  requests not installed — skipping CDN image fetch.")
+        return 0, 0
+
+    missing = _collect_missing_images(base_dir)
+    if not missing:
+        print("  No missing CDN images found.")
+        return 0, 0
+
+    print(f"  Found {len(missing)} missing CDN image(s). Downloading…")
+    downloaded = failed = 0
+    session = requests.Session()
+    session.headers["User-Agent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    )
+
+    for local_path, cdn_url in sorted(missing.items()):
+        rel = os.path.relpath(local_path, base_dir)
+        try:
+            resp = session.get(cdn_url, timeout=30, stream=True)
+            resp.raise_for_status()
+            os.makedirs(os.path.dirname(local_path), exist_ok=True)
+            with open(local_path, "wb") as fh:
+                for chunk in resp.iter_content(16384):
+                    fh.write(chunk)
+            downloaded += 1
+            print(f"  OK  {rel}")
+        except Exception as e:
+            failed += 1
+            print(f"  FAIL  {rel}  [{e}]")
+        time.sleep(0.05)
+
+    return downloaded, failed
+
+
 # ── entry point ───────────────────────────────────────────────────────────────
 
 def main():
@@ -430,6 +551,11 @@ def main():
         print(f"  {vid_total} iframe(s) replaced across {vid_files} file(s).")
     elif os.path.exists(os.path.join(base_dir, "media_map.json")):
         print("  No replaceable video iframes found.")
+
+    # ── Pass 4: fetch missing CDN images ──
+    print("\nPass 4: fetching missing CDN images…")
+    dl, fail = fetch_missing_images(base_dir)
+    print(f"  {dl} downloaded, {fail} failed.")
 
     print("\nDone.")
 

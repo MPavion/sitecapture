@@ -15,6 +15,7 @@ import scraper as sc
 import login as lg
 import cookie_extractor as ce
 import ai_assistant as ai_mod
+import fix_links as fl
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -815,6 +816,7 @@ class App(ctk.CTk):
 
     def _on_done(self):
         self._running = False
+        output_folder = None
         if self._running_pid:
             p = prj.load(self._running_pid)
             if p:
@@ -822,6 +824,7 @@ class App(ctk.CTk):
                 prj.save(p)
                 if self._active_project and self._active_project["id"] == p["id"]:
                     self._active_project = p
+                output_folder = p.get("output_folder")
         self._running_pid = None
         try:
             import winsound
@@ -830,6 +833,57 @@ class App(ctk.CTk):
             pass
         self.after(0, self._set_idle_buttons)
         self.after(0, self._refresh_sidebar)
+        if output_folder and os.path.isdir(output_folder):
+            threading.Thread(
+                target=self._run_fix_links,
+                args=(output_folder,),
+                daemon=True,
+            ).start()
+
+    def _run_fix_links(self, base_dir: str):
+        log = self._append_log
+        log(f"\n{'─'*50}")
+        log("  Post-processing: fix_links")
+        log(f"  Folder: {base_dir}")
+        log(f"{'─'*50}")
+
+        # Pass 1: rewrite internal links
+        log("Pass 1: rewriting internal links…")
+        total = changed = errors = 0
+        for root, _dirs, files in os.walk(base_dir):
+            for fname in files:
+                if not fname.lower().endswith((".html", ".htm")):
+                    continue
+                path = os.path.join(root, fname)
+                total += 1
+                try:
+                    if fl.rewrite_file(path, base_dir):
+                        changed += 1
+                except Exception as e:
+                    errors += 1
+                    log(f"  ✗ {os.path.relpath(path, base_dir)}: {e}")
+        log(f"  {total} files scanned, {changed} rewritten, {errors} errors.")
+
+        # Pass 2: inject accordion fix
+        log("Pass 2: injecting offline accordion script…")
+        acc = fl.fix_accordions(base_dir)
+        log(f"  {acc} page(s) patched." if acc else "  No accordion pages needed patching.")
+
+        # Pass 3: replace video embeds
+        log("Pass 3: replacing video iframes…")
+        vid_files, vid_total = fl.fix_video_embeds(base_dir)
+        if vid_total:
+            log(f"  {vid_total} iframe(s) replaced across {vid_files} file(s).")
+        else:
+            log("  No replaceable video iframes found.")
+
+        # Pass 4: fetch missing CDN images
+        log("Pass 4: fetching missing CDN images…")
+        dl, fail = fl.fetch_missing_images(base_dir)
+        log(f"  {dl} downloaded, {fail} failed.")
+
+        log("  Post-processing complete.")
+        log(f"{'─'*50}\n")
 
     def _on_stats_update(self, kw: dict):
         if not self._active_project:
