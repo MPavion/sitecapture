@@ -16,6 +16,7 @@ import login as lg
 import cookie_extractor as ce
 import ai_assistant as ai_mod
 import fix_links as fl
+import strip_pii as sp
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -836,16 +837,28 @@ class App(ctk.CTk):
         if output_folder and os.path.isdir(output_folder):
             threading.Thread(
                 target=self._run_fix_links,
-                args=(output_folder,),
+                args=(output_folder, p or {}),
                 daemon=True,
             ).start()
 
-    def _run_fix_links(self, base_dir: str):
+    def _run_fix_links(self, base_dir: str, project: dict):
         log = self._append_log
         log(f"\n{'─'*50}")
         log("  Post-processing: fix_links")
         log(f"  Folder: {base_dir}")
         log(f"{'─'*50}")
+
+        # Pass 0: PII stripping (only when project has PII config)
+        pii_classes  = project.get("pii_remove_css_classes", [])
+        pii_strings  = project.get("pii_replace_strings", {})
+        if pii_classes or pii_strings:
+            log("Pass 0: stripping PII…")
+            from pathlib import Path
+            cleaned, skipped = sp.strip_scrape(
+                Path(base_dir), pii_classes, pii_strings,
+                dry_run=False, log_fn=log,
+            )
+            log(f"  {cleaned} page(s) cleaned, {skipped} unchanged.")
 
         # Pass 1: rewrite internal links
         log("Pass 1: rewriting internal links…")

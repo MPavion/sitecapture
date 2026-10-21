@@ -111,11 +111,18 @@ def clean_html(html_bytes: bytes, remove_patterns: list[str],
 
 
 def strip_scrape(root: Path, remove_patterns: list[str],
-                 replacements: dict[str, str], dry_run: bool) -> None:
+                 replacements: dict[str, str], dry_run: bool,
+                 log_fn=print) -> tuple[int, int]:
+    """
+    Strip PII from all HTML files under *root*.
+
+    Returns (cleaned, skipped).  Pass log_fn to redirect output (e.g. to the
+    SiteCapture UI log); defaults to print for CLI use.
+    """
     html_files = list(root.rglob("*.html"))
     if not html_files:
-        print(f"No HTML files found under {root}")
-        return
+        log_fn(f"No HTML files found under {root}")
+        return 0, 0
 
     cleaned = 0
     skipped = 0
@@ -131,28 +138,24 @@ def strip_scrape(root: Path, remove_patterns: list[str],
 
         cleaned += 1
         if dry_run:
-            print(f"  [dry-run] would clean ({changes} change(s)): {rel}")
+            log_fn(f"  [dry-run] would clean ({changes} change(s)): {rel}")
         else:
             fpath.write_bytes(new_bytes)
-            print(f"  cleaned ({changes} change(s)): {rel}")
 
-    # Replace profile page with blank stub
-    profile_page = root / "profile" / "index.html"
-    if profile_page.exists():
-        stub_bytes = _PROFILE_STUB.encode("utf-8")
+    # Blank every profile/index.html found anywhere under root
+    # (handles archives where the site lives in a subdomain subfolder)
+    stub_bytes = _PROFILE_STUB.encode("utf-8")
+    for profile_page in sorted(root.rglob("profile/index.html")):
         if profile_page.read_bytes() != stub_bytes:
+            rel = profile_page.relative_to(root)
             if dry_run:
-                print(f"  [dry-run] would blank profile page: profile/index.html")
+                log_fn(f"  [dry-run] would blank: {rel}")
             else:
                 profile_page.write_bytes(stub_bytes)
-                print(f"  blanked profile page: profile/index.html")
+                log_fn(f"  blanked: {rel}")
                 cleaned += 1
 
-    print()
-    if dry_run:
-        print(f"Dry run complete. {cleaned} file(s) would be modified, {skipped} already clean.")
-    else:
-        print(f"Done. {cleaned} file(s) modified, {skipped} already clean.")
+    return cleaned, skipped
 
 
 def main():
@@ -190,7 +193,12 @@ def main():
         print("(dry-run mode — no files will be written)")
     print()
 
-    strip_scrape(root, _REMOVE_CLASS_PATTERNS, replacements, args.dry_run)
+    cleaned, skipped = strip_scrape(root, _REMOVE_CLASS_PATTERNS, replacements, args.dry_run)
+    print()
+    if args.dry_run:
+        print(f"Dry run complete. {cleaned} file(s) would be modified, {skipped} already clean.")
+    else:
+        print(f"Done. {cleaned} file(s) modified, {skipped} already clean.")
 
 
 if __name__ == "__main__":
